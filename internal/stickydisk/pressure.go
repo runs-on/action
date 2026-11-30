@@ -1,10 +1,13 @@
 package stickydisk
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sethvargo/go-githubactions"
 )
@@ -14,6 +17,11 @@ const (
 	criticalFreePct      = 5
 	warnFreeInodePct     = 10
 	criticalFreeInodePct = 5
+
+	// duBreakdownTimeout bounds the total time spent walking cache directories
+	// for the low-space summary. Snapshot-backed (especially :lazy-init) volumes
+	// with many cold inodes can otherwise stall teardown for minutes.
+	duBreakdownTimeout = 5 * time.Second
 )
 
 type diskStats struct {
@@ -98,10 +106,30 @@ func checkCritical(action *githubactions.Action, mountRoot string) {
 	}
 }
 
+func isRestoreOnly() bool {
+	path := strings.TrimSpace(os.Getenv(stickyDiskSkipSaveFileEnv))
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // warnOnPressure logs a usage summary in the post step and emits a warning
 // plus a job summary when the volume is running low on space or inodes.
-func warnOnPressure(action *githubactions.Action, mountRoot string) {
-	stats, err := statDisk(mountRoot)
+func warnOnPressure(action *githubactions.Action, mountRoot string, restoreOnly bool) {
+	warnOnPressureWith(action, mountRoot, restoreOnly, statDisk, duCacheDir, duBreakdownTimeout)
+}
+
+func warnOnPressureWith(
+	action *githubactions.Action,
+	mountRoot string,
+	restoreOnly bool,
+	stat func(string) (diskStats, error),
+	duDir func(context.Context, string) (string, error),
+	breakdownTimeout time.Duration,
+) {
+	stats, err := stat(mountRoot)
 	if err != nil {
 		action.Warningf("Could not check sticky disk usage: %v", err)
 		return
@@ -111,32 +139,71 @@ func warnOnPressure(action *githubactions.Action, mountRoot string) {
 		return
 	}
 
-	breakdown := usageBreakdown(mountRoot)
+	if restoreOnly || isRestoreOnly() {
+		action.Warningf("Sticky disk is running low on space (%s). This job is restore-only (sticky_save: false), so the volume will not be snapshotted; increase the sticky= label size (e.g. sticky=40gb) or reduce cache usage if jobs are running close to full.", stats)
+		summary := fmt.Sprintf("### :warning: Sticky disk cache almost full\n\n%s\n\nThis job is restore-only (`sticky_save: false`), so the volume will not be snapshotted. Increase the `sticky=` label size (e.g. `sticky=40gb`) or reduce cache usage if jobs are running close to full.\n", stats)
+		action.AddStepSummary(summary)
+		return
+	}
+
+	breakdown := usageBreakdownWith(mountRoot, duDir, breakdownTimeout)
 	action.Warningf("Sticky disk is running low on space (%s). The volume is snapshotted as-is: increase the sticky= label size (e.g. sticky=40gb) or reduce cache usage, otherwise caches will be automatically reset once the volume is critically full.", stats)
-	summary := fmt.Sprintf("### :warning: Sticky disk cache almost full\n\n%s\n\n```\n%s\n```\n\nIncrease the `sticky=` label size (e.g. `sticky=40gb`) or reduce cache usage. Caches are automatically reset when the volume becomes critically full (<%d%% free).\n", stats, breakdown, criticalFreePct)
-	action.AddStepSummary(summary)
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "### :warning: Sticky disk cache almost full\n\n%s\n\n", stats)
+	if breakdown != "" {
+		fmt.Fprintf(&summary, "```\n%s\n```\n\n", breakdown)
+	}
+	fmt.Fprintf(&summary, "Increase the `sticky=` label size (e.g. `sticky=40gb`) or reduce cache usage. Caches are automatically reset when the volume becomes critically full (<%d%% free).\n", criticalFreePct)
+	action.AddStepSummary(summary.String())
 }
 
-// usageBreakdown returns a du -sh style breakdown of the cache directories.
-func usageBreakdown(mountRoot string) string {
+// cacheDirs lists the cache directories on mountRoot. BuildKit is placed last
+// because its overlayfs snapshots can contain millions of cold inodes; smaller
+// directories get measured first within the shared timeout budget.
+func cacheDirs(mountRoot string) []string {
 	var targets []string
 	if entries, err := os.ReadDir(filepath.Join(mountRoot, "mounts")); err == nil {
 		for _, entry := range entries {
 			targets = append(targets, filepath.Join(mountRoot, "mounts", entry.Name()))
 		}
 	}
-	if _, err := os.Stat(filepath.Join(mountRoot, "buildkit", "root")); err == nil {
-		targets = append(targets, filepath.Join(mountRoot, "buildkit", "root"))
-	}
 	if _, err := os.Stat(gitMirrorDir(mountRoot)); err == nil {
 		targets = append(targets, gitMirrorDir(mountRoot))
 	}
-	if len(targets) == 0 {
-		return "(no cache directories)"
+	if _, err := os.Stat(filepath.Join(mountRoot, "buildkit", "root")); err == nil {
+		targets = append(targets, filepath.Join(mountRoot, "buildkit", "root"))
 	}
-	out, err := duCacheDirs(targets)
-	if err != nil {
-		return fmt.Sprintf("(du failed: %v)", err)
+	return targets
+}
+
+// usageBreakdownWith returns a du -sh style breakdown of the cache directories
+// when there are multiple caches to distinguish, bounded by timeout. Walking a
+// single cache directory adds no information over statfs and can fault in
+// millions of cold blocks on snapshot-backed (especially :lazy-init) volumes.
+func usageBreakdownWith(mountRoot string, duDir func(context.Context, string) (string, error), timeout time.Duration) string {
+	targets := cacheDirs(mountRoot)
+	switch len(targets) {
+	case 0:
+		return ""
+	case 1:
+		return targets[0]
 	}
-	return out
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	lines := make([]string, 0, len(targets))
+	for _, target := range targets {
+		line, err := duDir(ctx, target)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				lines = append(lines, fmt.Sprintf("(timed out)\t%s", target))
+			} else {
+				lines = append(lines, fmt.Sprintf("(du failed: %v)\t%s", err, target))
+			}
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
 }

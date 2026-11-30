@@ -518,9 +518,9 @@ func PostJob(action *githubactions.Action, cacheEntries []string) error {
 	return fatalErr
 }
 
-// DisplayUsage prints sticky disk timings and per-mount disk usage. Intended
-// for the post-execution phase, while the volume is still mounted.
-func DisplayUsage(action *githubactions.Action) {
+// DisplayUsage prints sticky disk timings and disk usage. Intended for the
+// post-execution phase, while the volume is still mounted.
+func DisplayUsage(action *githubactions.Action, restoreOnly bool) {
 	if timingsFile := os.Getenv(stickyDiskTimingsFileEnv); timingsFile != "" {
 		if content, err := os.ReadFile(timingsFile); err == nil {
 			action.Infof("Sticky disk timings: %s", strings.TrimSpace(string(content)))
@@ -533,5 +533,5 @@ func DisplayUsage(action *githubactions.Action) {
 	if _, err := os.Stat(mountRoot); err != nil {
 		return
 	}
-	warnOnPressure(action, mountRoot)
+	warnOnPressure(action, mountRoot, restoreOnly)
 }

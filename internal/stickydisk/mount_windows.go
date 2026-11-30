@@ -3,6 +3,7 @@
 package stickydisk
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -170,19 +171,22 @@ func removeCacheDir(_ *githubactions.Action, dir string) error {
 	return os.RemoveAll(dir)
 }
 
-// duCacheDirs returns a du -sh style breakdown of the given directories,
-// computed in-process (no du on Windows).
-func duCacheDirs(targets []string) (string, error) {
-	var b strings.Builder
-	for _, target := range targets {
-		fmt.Fprintf(&b, "%s\t%s\n", humanBytes(dirSizeBytes(target)), target)
+// duCacheDir returns a "SIZE\tPATH" line for one cache directory, computed
+// in-process (no du on Windows) and bounded by ctx.
+func duCacheDir(ctx context.Context, target string) (string, error) {
+	size, err := dirSizeBytes(ctx, target)
+	if err != nil {
+		return "", err
 	}
-	return strings.TrimSpace(b.String()), nil
+	return fmt.Sprintf("%s\t%s", humanBytes(size), target), nil
 }
 
-func dirSizeBytes(dir string) uint64 {
+func dirSizeBytes(ctx context.Context, dir string) (uint64, error) {
 	var total uint64
-	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -191,7 +195,10 @@ func dirSizeBytes(dir string) uint64 {
 		}
 		return nil
 	})
-	return total
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 func humanBytes(n uint64) string {

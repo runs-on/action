@@ -222,7 +222,7 @@ func handlePostExecution(action *githubactions.Action, ctx context.Context) {
 	// disk is unmounted and snapshotted, then display usage
 	if cfg.HasStickyDiskCache() {
 		postErr := stickydisk.PostJob(action, cfg.StickyCache)
-		stickydisk.DisplayUsage(action)
+		stickydisk.DisplayUsage(action, !cfg.StickySave)
 		if postErr != nil {
 			action.Fatalf("Sticky disk post-job cleanup failed: %v", postErr)
 		}

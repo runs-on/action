@@ -3,6 +3,7 @@
 package stickydisk
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -259,5 +260,25 @@ func TestCacheMountRejectsPreexistingBackupPath(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(backup, "user-file")); err != nil || string(got) != "user" {
 		t.Fatalf("user content at backup path was modified: %q, err = %v", got, err)
+	}
+}
+
+func TestDuCacheDirRespectsCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := duCacheDir(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("duCacheDir() error = %v", err)
+	}
+	if want := "5B\t" + dir; got != want {
+		t.Fatalf("duCacheDir() = %q, want %q", got, want)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := duCacheDir(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled duCacheDir() error = %v, want %v", err, context.Canceled)
 	}
 }

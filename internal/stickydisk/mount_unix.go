@@ -4,13 +4,17 @@ package stickydisk
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sethvargo/go-githubactions"
 )
@@ -262,11 +266,51 @@ func removeCacheDir(action *githubactions.Action, dir string) error {
 	return runLogged(action, "sudo", "rm", "-rf", dir)
 }
 
-// duCacheDirs returns a du -sh breakdown of the given directories. Some
-// contents may be root-owned (apt mode), hence sudo.
-func duCacheDirs(targets []string) (string, error) {
-	out, err := exec.Command("sudo", append([]string{"du", "-sh"}, targets...)...).CombinedOutput()
+// duCacheDir returns a "SIZE\tPATH" line for one cache directory, bounded by
+// ctx's deadline. Some contents may be root-owned (apt, buildkit), hence sudo.
+// When timeout(1) is available it runs inside sudo so the root-owned du
+// process is signalled and reaped directly on timeout rather than orphaned
+// behind sudo (where it could keep faulting in blocks or hold the mount busy).
+func duCacheDir(ctx context.Context, target string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	args := []string{"du", "-sh", "--", target}
+	useTimeout := false
+	cmdCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return "", context.DeadlineExceeded
+		}
+		if _, err := exec.LookPath("timeout"); err == nil {
+			secs := max(1, int(math.Ceil(remaining.Seconds())))
+			args = []string{"timeout", "-k", "2", strconv.Itoa(secs), "du", "-sh", "--", target}
+			useTimeout = true
+			// Give timeout(1) inside sudo room to finish its SIGTERM + 2s
+			// SIGKILL window and reap du before Go cancels sudo itself.
+			var cancel context.CancelFunc
+			cmdCtx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(4*time.Second))
+			defer cancel()
+		}
+	}
+
+	cmd := exec.CommandContext(cmdCtx, "sudo", args...)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if useTimeout {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code := exitErr.ExitCode()
+				if code == 124 || (code == 137 && ctx.Err() != nil) {
+					return "", context.DeadlineExceeded
+				}
+			}
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
+			return "", context.DeadlineExceeded
+		}
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil

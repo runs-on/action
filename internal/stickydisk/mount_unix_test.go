@@ -3,11 +3,14 @@
 package stickydisk
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sethvargo/go-githubactions"
 )
@@ -420,4 +423,72 @@ func TestCacheMountDiscardsWarmSourceAfterFailedMerge(t *testing.T) {
 	if _, statErr := os.Stat(src); !os.IsNotExist(statErr) {
 		t.Fatalf("partially merged warm source survived: %v", statErr)
 	}
+}
+
+func TestDuCacheDirReturnsSizeAndRespectsTimeout(t *testing.T) {
+	t.Run("fast du returns formatted output", func(t *testing.T) {
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Expect `du -sh -- <target>` (possibly wrapped by timeout).
+		duStub := "#!/bin/sh\nprintf '12M\\t%s\\n' \"$3\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "du"), []byte(duStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		target := filepath.Join(t.TempDir(), "cache")
+		got, err := duCacheDir(ctx, target)
+		if err != nil {
+			t.Fatalf("duCacheDir() error = %v", err)
+		}
+		if want := "12M\t" + target; got != want {
+			t.Fatalf("duCacheDir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("stalled du is stopped by timeout", func(t *testing.T) {
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "du"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		_, err := duCacheDir(ctx, t.TempDir())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("duCacheDir() error = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if elapsed := time.Since(started); elapsed > 4*time.Second {
+			t.Fatalf("stalled du took %s to time out", elapsed)
+		}
+	})
+
+	t.Run("expired context skips exec", func(t *testing.T) {
+		bin := t.TempDir()
+		marker := filepath.Join(t.TempDir(), "ran")
+		sudoStub := fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 1\n", marker)
+		if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte(sudoStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		_, err := duCacheDir(ctx, t.TempDir())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("duCacheDir() error = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("sudo ran despite expired context: %v", statErr)
+		}
+	})
 }

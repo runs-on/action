@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,7 +94,7 @@ func StampCheckout(dir, stateDir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	stamped := 0
+	var paths, objectIDs []string
 	for _, record := range bytes.Split(index, []byte{0}) {
 		meta, path, ok := strings.Cut(string(record), "\t")
 		if !ok || changed[path] {
@@ -107,7 +108,20 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		if len(fields) != 4 || fields[0] != "H" || fields[3] != "0" || (fields[1] != "100644" && fields[1] != "100755") {
 			continue
 		}
-		if stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2], start) {
+		paths = append(paths, path)
+		objectIDs = append(objectIDs, fields[2])
+	}
+
+	// A filter driver (Git LFS, one of the job's own) writes what the job's
+	// configuration makes of the object: the object id does not name the
+	// file's content.
+	filtered, err := filteredPaths(top, paths)
+	if err != nil {
+		return 0, err
+	}
+	stamped := 0
+	for i, path := range paths {
+		if !filtered[path] && stampPath(filepath.Join(top, filepath.FromSlash(path)), objectIDs[i], start) {
 			stamped++
 		}
 	}
@@ -174,9 +188,42 @@ func workTree(dir string) (top, head string, err error) {
 	return filepath.FromSlash(lines[0]), lines[1], nil
 }
 
+// filteredPaths returns the paths that have a filter driver.
+func filteredPaths(top string, paths []string) (map[string]bool, error) {
+	filtered := map[string]bool{}
+	if len(paths) == 0 {
+		return filtered, nil
+	}
+	var input bytes.Buffer
+	for _, path := range paths {
+		input.WriteString(path)
+		input.WriteByte(0)
+	}
+	out, err := gitWithInput(top, &input, "check-attr", "-z", "--stdin", "filter")
+	if err != nil {
+		return nil, err
+	}
+	// "<path>\0filter\0<value>\0" for each path; a driver is a name.
+	records := bytes.Split(out, []byte{0})
+	for i := 0; i+2 < len(records); i += 3 {
+		switch string(records[i+2]) {
+		case "unspecified", "unset", "set":
+		default:
+			filtered[string(records[i])] = true
+		}
+	}
+	return filtered, nil
+}
+
 // git runs git in dir and returns its standard output.
 func git(dir string, args ...string) ([]byte, error) {
+	return gitWithInput(dir, nil, args...)
+}
+
+// gitWithInput runs git in dir with input on its standard input.
+func gitWithInput(dir string, input io.Reader, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Stdin = input
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

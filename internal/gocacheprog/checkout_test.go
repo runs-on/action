@@ -75,6 +75,10 @@ func TestStampCheckout(t *testing.T) {
 		"assumed.txt":         "echo\n",
 		"skipped.txt":         "foxtrot\n",
 		"later.txt":           "golf\n",
+		// A filter driver, which only the job's configuration defines, writes
+		// this one.
+		".gitattributes": "filtered.txt filter=upper\n",
+		"filtered.txt":   "hotel\n",
 	})
 	tmp := t.TempDir()
 	clone := func(name string) string {
@@ -106,9 +110,9 @@ func TestStampCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 8
+		want := 9
 		if dir == second {
-			want = 4
+			want = 5
 		}
 		if n != want {
 			t.Errorf("stamped %d files in %s, want %d", n, dir, want)
@@ -129,6 +133,9 @@ func TestStampCheckout(t *testing.T) {
 	}
 	if a, b := modTime(t, filepath.Join(first, "a.txt")), modTime(t, filepath.Join(first, "dir", "b.txt")); a.Equal(b) {
 		t.Errorf("two files with different content got the same time %v", a)
+	}
+	if filtered := modTime(t, filepath.Join(first, "filtered.txt")); filtered.Year() < 2000 {
+		t.Errorf("filtered.txt, which a filter driver writes, was stamped %v, want its own time", filtered)
 	}
 	for _, path := range []string{"dir/b.txt", "assumed.txt", "skipped.txt", "later.txt"} {
 		if changed := modTime(t, filepath.Join(second, filepath.FromSlash(path))); changed.Year() < 2000 {

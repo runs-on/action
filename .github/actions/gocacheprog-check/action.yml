@@ -85,7 +85,37 @@ runs:
         }
         EOT
         printf 'package lib\n\nconst Run = "%s"\n' "${MODULE}" > lib/lib.go
-        printf 'package lib\n\nimport "testing"\n\nfunc TestRun(t *testing.T) {\n\tif Run == "" {\n\t\tt.Fatal("empty")\n\t}\n}\n' > lib/lib_test.go
+        # The test reads a file of the repository: another job, whose files
+        # have new modification times, reuses its result only through the
+        # stable times that tests=true gives the checkout.
+        mkdir -p lib/testdata
+        printf 'hello\n' > lib/testdata/word.txt
+        cat > lib/lib_test.go <<'EOT'
+        package lib
+
+        import (
+        	"os"
+        	"testing"
+        )
+
+        func TestRun(t *testing.T) {
+        	if Run == "" {
+        		t.Fatal("empty")
+        	}
+        }
+
+        func TestWord(t *testing.T) {
+        	b, err := os.ReadFile("testdata/word.txt")
+        	if err != nil || string(b) != "hello\n" {
+        		t.Fatalf("testdata/word.txt: %q, %v", b, err)
+        	}
+        }
+        EOT
+        # As a checkout: the same content makes the same commit tree in
+        # every job.
+        git -c init.defaultBranch=main init -q
+        git add -A
+        git -c user.name=ci -c user.email=ci@example.com -c commit.gpgsign=false commit -q -m module
         # The go command does not cache its view of files written in the
         # last two seconds.
         sleep 3

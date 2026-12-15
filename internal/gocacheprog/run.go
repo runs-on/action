@@ -40,9 +40,19 @@ func OptionsFromEnv(shareTestResults bool) Options {
 	}
 }
 
-// Run serves the go command on in and out until it exits.
+// Run serves the go command on in and out until it exits. A job that shares
+// test results first stamps the checkout the go command runs in, so that its
+// tests that read repository files can be reused too (see StampCheckout).
 func Run(in io.Reader, out io.Writer, shareTestResults bool) error {
-	c, err := New(OptionsFromEnv(shareTestResults))
+	opts := OptionsFromEnv(shareTestResults)
+	if shareTestResults {
+		if dir, err := os.Getwd(); err == nil {
+			if _, err := StampCheckout(dir, opts.Dir); err != nil {
+				fmt.Fprintf(os.Stderr, "runs-on/action: could not give the checkout's files stable times (%v); tests that read them run again.\n", err)
+			}
+		}
+	}
+	c, err := New(opts)
 	if err != nil {
 		return fmt.Errorf("open the build cache: %w", err)
 	}

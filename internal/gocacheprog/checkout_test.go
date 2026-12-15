@@ -74,6 +74,7 @@ func TestStampCheckout(t *testing.T) {
 		"same-content-as-a.x": "alpha\n",
 		"assumed.txt":         "echo\n",
 		"skipped.txt":         "foxtrot\n",
+		"later.txt":           "golf\n",
 	})
 	tmp := t.TempDir()
 	clone := func(name string) string {
@@ -93,6 +94,11 @@ func TestStampCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Another process of the job writes a file while the checkout is stamped.
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(second, "later.txt"), later, later); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, dir := range []string{first, second} {
 		// From a package directory, as the go command runs.
@@ -100,7 +106,7 @@ func TestStampCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 7
+		want := 8
 		if dir == second {
 			want = 4
 		}
@@ -124,10 +130,16 @@ func TestStampCheckout(t *testing.T) {
 	if a, b := modTime(t, filepath.Join(first, "a.txt")), modTime(t, filepath.Join(first, "dir", "b.txt")); a.Equal(b) {
 		t.Errorf("two files with different content got the same time %v", a)
 	}
-	for _, path := range []string{"dir/b.txt", "assumed.txt", "skipped.txt"} {
+	for _, path := range []string{"dir/b.txt", "assumed.txt", "skipped.txt", "later.txt"} {
 		if changed := modTime(t, filepath.Join(second, filepath.FromSlash(path))); changed.Year() < 2000 {
 			t.Errorf("%s, which the job changed, was stamped %v, want its own time", path, changed)
 		}
+	}
+
+	// Git's plumbing sees only what the job changed.
+	gitRun(t, first, "diff-index", "--quiet", "HEAD", "--")
+	if got := gitRun(t, second, "diff-files", "--name-only"); got != "dir/b.txt\n" {
+		t.Errorf("git diff-files after stamping lists %q, want only dir/b.txt", got)
 	}
 
 	// The next go command of the job finds the checkout stamped.

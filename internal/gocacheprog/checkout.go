@@ -76,6 +76,9 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		return 0, nil
 	}
 
+	// A file written from now on, by another process of the job, may be
+	// missing from the list of changed files: it keeps its own time.
+	start := time.Now()
 	modified, err := git(top, "ls-files", "--modified", "-z")
 	if err != nil {
 		return 0, err
@@ -104,7 +107,7 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		if len(fields) != 4 || fields[0] != "H" || fields[3] != "0" || (fields[1] != "100644" && fields[1] != "100755") {
 			continue
 		}
-		if stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2]) {
+		if stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2], start) {
 			stamped++
 		}
 	}
@@ -125,28 +128,33 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		if len(fields) != 3 || fields[1] != "tree" {
 			continue
 		}
-		stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2])
+		stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2], start)
 	}
+
+	// Git's index still holds the times of the checkout: without a refresh,
+	// git diff-index and diff-files would list every stamped file as changed.
+	// It rereads them once, as the job's next git status would. Its error,
+	// such as a lock held by another git command, only leaves that to git.
+	_, _ = git(top, "update-index", "-q", "--refresh")
 
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return stamped, err
 	}
-	tmp := marker + ".tmp"
-	if err := os.WriteFile(tmp, []byte(head), 0o644); err != nil {
-		return stamped, err
-	}
-	return stamped, os.Rename(tmp, marker)
+	// A marker read while another go command writes it does not match, and
+	// that command only stamps again.
+	return stamped, os.WriteFile(marker, []byte(head), 0o644)
 }
 
-// stampPath sets path's times from objectID. A path the job deleted or cannot
-// change keeps its times: the go command then sees what the job did.
-func stampPath(path, objectID string) bool {
+// stampPath sets path's times from objectID. A path the job deleted, changed
+// since start or cannot change keeps its times: the go command then sees what
+// the job did.
+func stampPath(path, objectID string, start time.Time) bool {
 	at, err := stampTime(objectID)
 	if err != nil {
 		return false
 	}
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.ModTime().Before(start) {
 		return false
 	}
 	return os.Chtimes(path, at, at) == nil

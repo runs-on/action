@@ -85,8 +85,8 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		changed[string(path)] = true
 	}
 
-	// One record per index entry: "<mode> <object id> <stage>\t<path>".
-	index, err := git(top, "ls-files", "--stage", "-z")
+	// One record per index entry: "<tag> <mode> <object id> <stage>\t<path>".
+	index, err := git(top, "ls-files", "--stage", "-v", "-z")
 	if err != nil {
 		return 0, err
 	}
@@ -98,11 +98,13 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		}
 		fields := strings.Fields(meta)
 		// Regular files only: links and submodules are not the content of
-		// their entry, and a conflicted path has no single one.
-		if len(fields) != 3 || fields[2] != "0" || (fields[0] != "100644" && fields[0] != "100755") {
+		// their entry, and a conflicted path has no single one. Git does not
+		// look at a file marked assume-unchanged (tag "h") or skip-worktree
+		// ("S"), so --modified does not list it when the job changed it.
+		if len(fields) != 4 || fields[0] != "H" || fields[3] != "0" || (fields[1] != "100644" && fields[1] != "100755") {
 			continue
 		}
-		if stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[1]) {
+		if stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2]) {
 			stamped++
 		}
 	}

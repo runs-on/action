@@ -72,6 +72,8 @@ func TestStampCheckout(t *testing.T) {
 		"dir/sub/c.txt":       "charlie\n",
 		"dir/sub/testdata/d":  "delta\n",
 		"same-content-as-a.x": "alpha\n",
+		"assumed.txt":         "echo\n",
+		"skipped.txt":         "foxtrot\n",
 	})
 	tmp := t.TempDir()
 	clone := func(name string) string {
@@ -82,10 +84,14 @@ func TestStampCheckout(t *testing.T) {
 	first := clone("first")
 	time.Sleep(20 * time.Millisecond)
 	second := clone("second")
-	// The second job changed a file before its first go command, keeping its
-	// size.
-	if err := os.WriteFile(filepath.Join(second, "dir", "b.txt"), []byte("BRAVO\n"), 0o644); err != nil {
-		t.Fatal(err)
+	// The second job changed files before its first go command, keeping their
+	// size: git does not look at two of them for changes.
+	gitRun(t, second, "update-index", "--assume-unchanged", "assumed.txt")
+	gitRun(t, second, "update-index", "--skip-worktree", "skipped.txt")
+	for name, content := range map[string]string{"dir/b.txt": "BRAVO\n", "assumed.txt": "ECHO\n", "skipped.txt": "FOXTROT\n"} {
+		if err := os.WriteFile(filepath.Join(second, filepath.FromSlash(name)), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	for _, dir := range []string{first, second} {
@@ -94,7 +100,7 @@ func TestStampCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 5
+		want := 7
 		if dir == second {
 			want = 4
 		}
@@ -118,8 +124,10 @@ func TestStampCheckout(t *testing.T) {
 	if a, b := modTime(t, filepath.Join(first, "a.txt")), modTime(t, filepath.Join(first, "dir", "b.txt")); a.Equal(b) {
 		t.Errorf("two files with different content got the same time %v", a)
 	}
-	if changed := modTime(t, filepath.Join(second, "dir", "b.txt")); changed.Year() < 2000 {
-		t.Errorf("a file the job changed was stamped %v, want its own time", changed)
+	for _, path := range []string{"dir/b.txt", "assumed.txt", "skipped.txt"} {
+		if changed := modTime(t, filepath.Join(second, filepath.FromSlash(path))); changed.Year() < 2000 {
+			t.Errorf("%s, which the job changed, was stamped %v, want its own time", path, changed)
+		}
 	}
 
 	// The next go command of the job finds the checkout stamped.

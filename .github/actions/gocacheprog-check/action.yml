@@ -111,11 +111,15 @@ runs:
         	}
         }
         EOT
-        # As a checkout: the same content makes the same commit tree in
-        # every job.
+        # As a checkout of one commit in every job: go build stamps the
+        # commit, its time and whether the tree is clean into the main
+        # package, so the commit's dates are fixed and the build outputs
+        # ignored.
+        printf '/app\n/app.exe\n*.log\n' > .gitignore
         git -c init.defaultBranch=main init -q
         git add -A
-        git -c user.name=ci -c user.email=ci@example.com -c commit.gpgsign=false commit -q -m module
+        GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' \
+          git -c user.name=ci -c user.email=ci@example.com -c commit.gpgsign=false commit -q -m module
         # The go command does not cache its view of files written in the
         # last two seconds.
         sleep 3

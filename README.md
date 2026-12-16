@@ -439,7 +439,11 @@ Container jobs work too: the runner mounts the action, and so the helper, into t
 
 Compiled packages are shared between jobs; test results are not. Within a job, tests whose inputs did not change are still reported as `(cached)`, but a new job runs its tests again, because a test can depend on things Go does not track, such as a database or the network.
 
-To share test results too, use `go,tests=true`. A job then reports `(cached)` for a test that passed in another job with the same inputs: the package, its dependencies, and the files and environment variables the test read through the standard library. Go does not see a database, the network or a file read by a child process, so keep the default for tests that depend on those, or run them with `go test -count=1`. Jobs that use `go` never read the results that `go,tests=true` jobs share. What a passing test printed is stored with its result, so with `tests=true` it is readable by any job that can read the cache, including pull requests from forks: do not use it for tests that print secrets.
+To share test results too, use `go,tests=true`. A job then reports `(cached)` for a test that passed in another job with the same inputs: the package, its dependencies, and the files and environment variables the test read through the standard library. Go does not see a database, the network or a file read by a child process, so keep the default for tests that depend on those, or run them with `go test -count=1`. Jobs that use `go` never read the results that `go,tests=true` jobs share.
+
+The go command keys a file a test read on its size and modification time, not its content, and a fresh checkout gives every file a new time. So with `tests=true`, before the first go command of the job, the action's helper gives each file of the git checkout that the job did not change a time derived from its git object id: the same content gets the same time in every job, and a test that reads a fixture or a golden file is reused too. The go command compares these times for equality, so it never reuses a result for content it did not see. Tools that rebuild when a source is newer than its output, such as make or Cargo, would see the checkout's files as old: do not combine `tests=true` with their outputs restored from a cache or a sticky disk.
+
+What a passing test printed is stored with its result, so with `tests=true` it is readable by any job that can read the cache, including pull requests from forks: do not use it for tests that print secrets.
 
 #### `remote_cache: gradle`
 

@@ -112,17 +112,17 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		objectIDs = append(objectIDs, fields[2])
 	}
 
-	// A filter driver (Git LFS, one of the job's own) writes what the job's
-	// configuration makes of the object: the object id does not name the
-	// file's content.
-	filtered, err := filteredPaths(top, paths)
+	// A filter driver (Git LFS, one of the job's own) or an encoding writes
+	// what the job's configuration makes of the object: the object id does
+	// not name the file's content.
+	converted, err := convertedPaths(top, paths)
 	if err != nil {
 		return 0, err
 	}
-	stamped := 0
+	stamped := map[string]bool{}
 	for i, path := range paths {
-		if !filtered[path] && stampPath(filepath.Join(top, filepath.FromSlash(path)), objectIDs[i], start) {
-			stamped++
+		if !converted[path] && stampPath(filepath.Join(top, filepath.FromSlash(path)), objectIDs[i], start, false) {
+			stamped[path] = true
 		}
 	}
 
@@ -130,7 +130,7 @@ func StampCheckout(dir, stateDir string) (int, error) {
 	// entries in it keep their own times, which the go command hashes as well.
 	trees, err := git(top, "ls-tree", "-r", "-t", "-z", "HEAD")
 	if err != nil {
-		return stamped, err
+		return len(stamped), err
 	}
 	for _, record := range bytes.Split(trees, []byte{0}) {
 		meta, path, ok := strings.Cut(string(record), "\t")
@@ -142,34 +142,65 @@ func StampCheckout(dir, stateDir string) (int, error) {
 		if len(fields) != 3 || fields[1] != "tree" {
 			continue
 		}
-		stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2], start)
+		stampPath(filepath.Join(top, filepath.FromSlash(path)), fields[2], start, true)
 	}
 
 	// Git's index still holds the times of the checkout: without a refresh,
 	// git diff-index and diff-files would list every stamped file as changed.
-	// It rereads them once, as the job's next git status would. Its error,
-	// such as a lock held by another git command, only leaves that to git.
-	_, _ = git(top, "update-index", "-q", "--refresh")
+	// It rereads them once, as the job's next git status would. When it fails,
+	// for a lock another git command holds, no marker is written, so that the
+	// next go command tries again.
+	_, refreshErr := git(top, "update-index", "-q", "--refresh")
+
+	// A file written between its check and its new time, by another process of
+	// the job, would keep the time of the object: git compares its content
+	// again, and a changed one gets a time of its own.
+	modified, err = git(top, "ls-files", "--modified", "-z")
+	if err != nil {
+		return len(stamped), err
+	}
+	now := time.Now()
+	for _, path := range bytes.Split(modified, []byte{0}) {
+		if stamped[string(path)] {
+			delete(stamped, string(path))
+			_ = os.Chtimes(filepath.Join(top, filepath.FromSlash(string(path))), now, now)
+		}
+	}
+	if refreshErr != nil {
+		return len(stamped), nil
+	}
 
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		return stamped, err
+		return len(stamped), err
 	}
 	// A marker read while another go command writes it does not match, and
 	// that command only stamps again.
-	return stamped, os.WriteFile(marker, []byte(head), 0o644)
+	return len(stamped), os.WriteFile(marker, []byte(head), 0o644)
 }
 
-// stampPath sets path's times from objectID. A path the job deleted, changed
-// since start or cannot change keeps its times: the go command then sees what
-// the job did.
-func stampPath(path, objectID string, start time.Time) bool {
+// beforeChtimes, when set by a test, runs between a path's check and its new
+// times.
+var beforeChtimes func(path string)
+
+// stampPath gives path, a regular file or a directory as dir says, the times
+// derived from objectID. A path the job deleted, replaced, changed since start
+// or cannot change keeps its times: the go command then sees what the job did.
+func stampPath(path, objectID string, start time.Time, dir bool) bool {
 	at, err := stampTime(objectID)
 	if err != nil {
 		return false
 	}
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.ModTime().Before(start) {
+	if err != nil || info.IsDir() != dir || !(dir || info.Mode().IsRegular()) || !info.ModTime().Before(start) {
 		return false
+	}
+	// Already stamped by an earlier commit: a new time would also change the
+	// file's ctime, and git would read it again.
+	if info.ModTime().Equal(at) {
+		return true
+	}
+	if beforeChtimes != nil {
+		beforeChtimes(path)
 	}
 	return os.Chtimes(path, at, at) == nil
 }
@@ -188,31 +219,33 @@ func workTree(dir string) (top, head string, err error) {
 	return filepath.FromSlash(lines[0]), lines[1], nil
 }
 
-// filteredPaths returns the paths that have a filter driver.
-func filteredPaths(top string, paths []string) (map[string]bool, error) {
-	filtered := map[string]bool{}
+// convertedPaths returns the paths that have a filter driver or a working
+// tree encoding.
+func convertedPaths(top string, paths []string) (map[string]bool, error) {
+	converted := map[string]bool{}
 	if len(paths) == 0 {
-		return filtered, nil
+		return converted, nil
 	}
 	var input bytes.Buffer
 	for _, path := range paths {
 		input.WriteString(path)
 		input.WriteByte(0)
 	}
-	out, err := gitWithInput(top, &input, "check-attr", "-z", "--stdin", "filter")
+	out, err := gitWithInput(top, &input, "check-attr", "-z", "--stdin", "filter", "working-tree-encoding")
 	if err != nil {
 		return nil, err
 	}
-	// "<path>\0filter\0<value>\0" for each path; a driver is a name.
+	// "<path>\0<attribute>\0<value>\0" for each path and attribute: a
+	// driver or an encoding is a name.
 	records := bytes.Split(out, []byte{0})
 	for i := 0; i+2 < len(records); i += 3 {
 		switch string(records[i+2]) {
 		case "unspecified", "unset", "set":
 		default:
-			filtered[string(records[i])] = true
+			converted[string(records[i])] = true
 		}
 	}
-	return filtered, nil
+	return converted, nil
 }
 
 // git runs git in dir and returns its standard output.

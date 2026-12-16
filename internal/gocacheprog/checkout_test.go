@@ -76,9 +76,11 @@ func TestStampCheckout(t *testing.T) {
 		"skipped.txt":         "foxtrot\n",
 		"later.txt":           "golf\n",
 		// A filter driver, which only the job's configuration defines, writes
-		// this one.
-		".gitattributes": "filtered.txt filter=upper\n",
+		// one, and the other is converted to UTF-16.
+		".gitattributes": "filtered.txt filter=upper\nencoded.txt working-tree-encoding=UTF-16LE\n",
 		"filtered.txt":   "hotel\n",
+		"encoded.txt":    "i\x00n\x00d\x00i\x00a\x00\n\x00",
+		"replaced/x.txt": "xray\n",
 	})
 	tmp := t.TempDir()
 	clone := func(name string) string {
@@ -98,6 +100,13 @@ func TestStampCheckout(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A tracked directory became a file.
+	if err := os.RemoveAll(filepath.Join(second, "replaced")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, "replaced"), []byte("yankee\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	// Another process of the job writes a file while the checkout is stamped.
 	later := time.Now().Add(time.Hour)
 	if err := os.Chtimes(filepath.Join(second, "later.txt"), later, later); err != nil {
@@ -110,7 +119,7 @@ func TestStampCheckout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := 9
+		want := 10
 		if dir == second {
 			want = 5
 		}
@@ -134,10 +143,12 @@ func TestStampCheckout(t *testing.T) {
 	if a, b := modTime(t, filepath.Join(first, "a.txt")), modTime(t, filepath.Join(first, "dir", "b.txt")); a.Equal(b) {
 		t.Errorf("two files with different content got the same time %v", a)
 	}
-	if filtered := modTime(t, filepath.Join(first, "filtered.txt")); filtered.Year() < 2000 {
-		t.Errorf("filtered.txt, which a filter driver writes, was stamped %v, want its own time", filtered)
+	for _, path := range []string{"filtered.txt", "encoded.txt"} {
+		if converted := modTime(t, filepath.Join(first, path)); converted.Year() < 2000 {
+			t.Errorf("%s, which git converts, was stamped %v, want its own time", path, converted)
+		}
 	}
-	for _, path := range []string{"dir/b.txt", "assumed.txt", "skipped.txt", "later.txt"} {
+	for _, path := range []string{"dir/b.txt", "assumed.txt", "skipped.txt", "later.txt", "replaced"} {
 		if changed := modTime(t, filepath.Join(second, filepath.FromSlash(path))); changed.Year() < 2000 {
 			t.Errorf("%s, which the job changed, was stamped %v, want its own time", path, changed)
 		}
@@ -145,8 +156,8 @@ func TestStampCheckout(t *testing.T) {
 
 	// Git's plumbing sees only what the job changed.
 	gitRun(t, first, "diff-index", "--quiet", "HEAD", "--")
-	if got := gitRun(t, second, "diff-files", "--name-only"); got != "dir/b.txt\n" {
-		t.Errorf("git diff-files after stamping lists %q, want only dir/b.txt", got)
+	if got := gitRun(t, second, "diff-files", "--name-only"); got != "dir/b.txt\nreplaced/x.txt\n" {
+		t.Errorf("git diff-files after stamping lists %q, want only dir/b.txt and replaced/x.txt", got)
 	}
 
 	// The next go command of the job finds the checkout stamped.
@@ -171,6 +182,53 @@ func TestStampCheckout(t *testing.T) {
 	if n, err := gocacheprog.StampCheckout(t.TempDir(), filepath.Join(tmp, "state-none")); n != 0 || err != nil {
 		t.Errorf("outside a work tree: %d files, %v, want 0 and no error", n, err)
 	}
+}
+
+// TestStampCheckoutChecksContentAgain: a file another process writes between
+// its check and its new times gets a time of its own.
+func TestStampCheckoutChecksContentAgain(t *testing.T) {
+	origin := newOrigin(t, map[string]string{"a.txt": "alpha\n", "b.txt": "bravo\n"})
+	dir := filepath.Join(t.TempDir(), "clone")
+	gitRun(t, filepath.Dir(dir), "clone", "-q", origin, dir)
+	defer gocacheprog.SetBeforeChtimes(func(path string) {
+		if filepath.Base(path) == "a.txt" {
+			if err := os.WriteFile(path, []byte("ALPHA\n"), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+	})()
+	if n, err := gocacheprog.StampCheckout(dir, t.TempDir()); n != 1 || err != nil {
+		t.Errorf("stamped %d files, %v, want 1", n, err)
+	}
+	if a := modTime(t, filepath.Join(dir, "a.txt")); a.Year() < 2000 {
+		t.Errorf("a.txt, written while it was stamped, has %v, want a time of its own", a)
+	}
+	if b := modTime(t, filepath.Join(dir, "b.txt")); b.Year() >= 1990 {
+		t.Errorf("b.txt: %v, want a stamped time", b)
+	}
+}
+
+// TestStampCheckoutRetriesALockedIndex: when another git command holds the
+// index, the next go command stamps again and refreshes it.
+func TestStampCheckoutRetriesALockedIndex(t *testing.T) {
+	origin := newOrigin(t, map[string]string{"a.txt": "alpha\n"})
+	dir := filepath.Join(t.TempDir(), "clone")
+	gitRun(t, filepath.Dir(dir), "clone", "-q", origin, dir)
+	state := t.TempDir()
+	lock := filepath.Join(dir, ".git", "index.lock")
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := gocacheprog.StampCheckout(dir, state); n != 1 || err != nil {
+		t.Errorf("with the index locked: stamped %d files, %v, want 1", n, err)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := gocacheprog.StampCheckout(dir, state); n != 1 || err != nil {
+		t.Errorf("once unlocked: stamped %d files, %v, want 1", n, err)
+	}
+	gitRun(t, dir, "diff-index", "--quiet", "HEAD", "--")
 }
 
 // TestSharedTestThatReadsRepositoryFilesIsReused drives the real go command:

@@ -265,7 +265,8 @@ func (c *Cache) Put(actionID, outputID, body []byte) (string, error) {
 		return path, err
 	}
 	c.markUsed(actionID)
-	if c.remoteUp() && len(actionID) == actionIDSize && !isDirIndex(body) {
+	packedOnly := isDirIndex(body) && len(body) <= maxPackedOutput
+	if c.remoteUp() && len(actionID) == actionIDSize && !packedOnly {
 		c.uploadWG.Add(1)
 		select {
 		case c.uploads <- upload{actionID: actionID, outputID: outputID, stored: stored, test: test}:

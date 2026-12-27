@@ -163,6 +163,9 @@ func TestLostOrDamagedPackFallsBackToEntries(t *testing.T) {
 	for name, damage := range map[string]func([]byte) []byte{
 		"expired": func([]byte) []byte { return nil },
 		"cut":     func(data []byte) []byte { return data[:len(data)/2] },
+		"cut after a record": func(data []byte) []byte {
+			return data[:packRecordHeaderSize+binary.BigEndian.Uint64(data[actionIDSize:])]
+		},
 		"changed": func(data []byte) []byte {
 			data = bytes.Clone(data)
 			data[len(data)-1] ^= 1
@@ -249,5 +252,104 @@ func TestIndexesOfACheckoutAreNotStoredOneByOne(t *testing.T) {
 	build[5] = dirIndex(1, "checkout 2")
 	if missed, saved := runJob(t, endpoint, false, build); missed != 1 || saved != 0 || len(store.puts) != 0 {
 		t.Errorf("the next checkout missed %d entries, saved %d and made PUTs %v, want 1, 0 and none", missed, saved, store.puts)
+	}
+}
+
+func put(t *testing.T, c *Cache, n int, body []byte) {
+	t.Helper()
+	id := sha256.Sum256(body)
+	if _, err := c.Put(action(n), id[:], body); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openCache(t *testing.T, opts Options) *Cache {
+	t.Helper()
+	c, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (s *countingStore) contains(kinds string, content []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, data := range s.data {
+		if kind(key) == kinds && bytes.Contains(data, content) {
+			return true
+		}
+	}
+	return false
+}
+
+// A job's steps can stop sharing test results: what its tests print from then
+// on stays on local disk, though the job used the same entries before.
+func TestLocalTestRecordsAreNotPacked(t *testing.T) {
+	store, endpoint := newCountingStore(t)
+	opts := Options{Dir: t.TempDir(), Endpoint: endpoint, Namespace: "test", ShareTestResults: true}
+	c := openCache(t, opts)
+	put(t, c, 1, []byte("compiled package"))
+	put(t, c, 2, []byte("shared\nok  \texample.com/m\t0.01s\n"))
+	_ = c.Close()
+	opts.ShareTestResults = false
+	c = openCache(t, opts)
+	put(t, c, 2, []byte("private\nok  \texample.com/m\t0.02s\n"))
+	_ = c.Close()
+	if _, err := SaveList(opts, "job"); err != nil {
+		t.Fatal(err)
+	}
+	if store.contains("packs", []byte("private")) {
+		t.Error("a pack holds what a test printed in a job that does not share test results")
+	}
+	if !store.contains("packs", []byte("compiled package")) {
+		t.Error("no pack holds the compiled package")
+	}
+}
+
+// The go command rewrites the log of what a test read under the same action
+// ID, so the next run must get the last one.
+func TestNextRunGetsTheLastTestLog(t *testing.T) {
+	_, endpoint := newCountingStore(t)
+	build := map[int][]byte{1: []byte("# test log\ngetenv OLD\n")}
+	for i := range 60 {
+		build[100+i] = bytes.Repeat(action(i), maxPackedOutput/actionIDSize)
+	}
+	runJob(t, endpoint, true, build)
+
+	opts := Options{Dir: t.TempDir(), Endpoint: endpoint, Namespace: "test", ShareTestResults: true}
+	if err := Prefetch(opts, "job"); err != nil {
+		t.Fatal(err)
+	}
+	c := openCache(t, opts)
+	for n := range build {
+		if _, ok, _ := c.Get(action(n)); !ok {
+			t.Fatalf("entry %d missed", n)
+		}
+	}
+	last := []byte("# test log\ngetenv NEW\n")
+	put(t, c, 1, last)
+	put(t, c, 2, []byte("ok  \texample.com/m\t0.01s\n"))
+	_ = c.Close()
+	if _, err := SaveList(opts, "job"); err != nil {
+		t.Fatal(err)
+	}
+
+	build[1] = last
+	build[2] = []byte("ok  \texample.com/m\t0.01s\n")
+	if missed, saved := runJob(t, endpoint, true, build); missed != 0 || saved != 0 {
+		t.Errorf("the next run missed %d entries and saved %d, want 0 and 0", missed, saved)
+	}
+}
+
+// An index too large for a pack is stored on its own, so the list never names
+// an entry that is stored nowhere.
+func TestLargeIndexIsStoredOnItsOwn(t *testing.T) {
+	store, endpoint := newCountingStore(t)
+	build := map[int][]byte{1: []byte("compiled package"), 2: append(dirIndex(1, ""), make([]byte, maxPackedOutput)...)}
+	runJob(t, endpoint, false, build)
+	store.reset()
+	if missed, saved := runJob(t, endpoint, false, build); missed != 0 || saved != 0 || len(store.puts) != 0 {
+		t.Errorf("an unchanged run missed %d entries, saved %d and made PUTs %v, want 0, 0 and none", missed, saved, store.puts)
 	}
 }

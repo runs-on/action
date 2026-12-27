@@ -193,6 +193,11 @@ func SaveList(opts Options, listKey string) (int, error) {
 			continue
 		}
 		seen[id] = true
+		// An entry that was shared earlier in the job may since have been
+		// replaced by a test record that must stay on local disk.
+		if _, local, ok := disk.get(id[:]); ok && local {
+			continue
+		}
 		used = append(used, id)
 		// A new index of a source directory alone does not replace a list:
 		// every checkout has new ones.
@@ -202,11 +207,11 @@ func SaveList(opts Options, listKey string) (int, error) {
 	if _, err := os.Stat(stale); err == nil {
 		changed = true
 	}
-	if !changed || len(used) == 0 {
+	next, add, outdated := planPacks(opts, disk, previous.packs, used)
+	if !changed && !outdated || len(used) == 0 {
 		return 0, nil
 	}
 	client := newStoreClient(opts.Endpoint)
-	next, add := planPacks(opts, disk, previous.packs, used)
 	packCtx, cancelPacks := context.WithTimeout(context.Background(), packUploadTimeout)
 	defer cancelPacks()
 	packs, err := writePacks(opts, disk, func(key string, body io.Reader, size int64) error {

@@ -33,6 +33,9 @@ const (
 	minPackSize = 8 << 20
 
 	packRecordHeaderSize = actionIDSize + 8
+
+	// A local pack index holds, for each record, its header and output ID.
+	packIndexRecordSize = packRecordHeaderSize + outputIDSize
 )
 
 // A job's list holds the magic header, the number of packs and of single
@@ -92,8 +95,9 @@ func packIndexPath(opts Options, id [sha256.Size]byte) string {
 }
 
 // fetchPack downloads a pack and writes its entries to local disk as they
-// arrive. Each output is checked against its ID, as when fetched alone. A
-// pack that is not whole gets no local index, so the post step replaces it.
+// arrive. Each output is checked against its ID, as when fetched alone, and
+// the pack against its name. A pack that is not whole gets no local index, so
+// the post step replaces it.
 func (c *Cache) fetchPack(id [sha256.Size]byte) error {
 	body, ok, err := c.remote.open(c.ctx, packPath(c.opts, id))
 	if err != nil {
@@ -103,6 +107,8 @@ func (c *Cache) fetchPack(id [sha256.Size]byte) error {
 		return os.ErrNotExist
 	}
 	defer func() { _ = body.Close() }()
+	hash := sha256.New()
+	pack := io.TeeReader(body, hash)
 	// Writing many small files is the slow part, so records are written in
 	// parallel.
 	sem := make(chan struct{}, 16)
@@ -112,7 +118,7 @@ func (c *Cache) fetchPack(id [sha256.Size]byte) error {
 	var index []byte
 	header := make([]byte, packRecordHeaderSize)
 	for {
-		if _, err := io.ReadFull(body, header); err == io.EOF {
+		if _, err := io.ReadFull(pack, header); err == io.EOF {
 			break
 		} else if err != nil {
 			return err
@@ -122,11 +128,11 @@ func (c *Cache) fetchPack(id [sha256.Size]byte) error {
 			return errCorruptEntry
 		}
 		record := make([]byte, size)
-		if _, err := io.ReadFull(body, record); err != nil {
+		if _, err := io.ReadFull(pack, record); err != nil {
 			return err
 		}
 		actionID := bytes.Clone(header[:actionIDSize])
-		index = append(index, header...)
+		index = append(append(index, header...), record[headerSize-outputIDSize:headerSize]...)
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
@@ -136,7 +142,7 @@ func (c *Cache) fetchPack(id [sha256.Size]byte) error {
 		})
 	}
 	wg.Wait()
-	if failed.Load() {
+	if failed.Load() || [sha256.Size]byte(hash.Sum(nil)) != id {
 		return errCorruptEntry
 	}
 	return os.WriteFile(packIndexPath(c.opts, id), index, 0o644)
@@ -157,10 +163,15 @@ func (c *Cache) storeRecord(actionID, record []byte) error {
 // planPacks returns the list of a job that used these entries, with the packs
 // it downloaded that are worth keeping, and which of its packed entries need a
 // new pack. A pack stays when it is large enough and most of it is still used.
-func planPacks(opts Options, disk *diskStore, old [][sha256.Size]byte, used [][actionIDSize]byte) (list jobList, add [][actionIDSize]byte) {
-	inUse := make(map[[actionIDSize]byte]bool, len(used))
+// One that holds an earlier output of a used entry never stays, and outdated
+// tells that there was one: the go command rewrites some test records under the
+// same action ID, and the next run must get the last one.
+func planPacks(opts Options, disk *diskStore, old [][sha256.Size]byte, used [][actionIDSize]byte) (list jobList, add [][actionIDSize]byte, outdated bool) {
+	inUse := make(map[[actionIDSize]byte]Entry, len(used))
 	for _, id := range used {
-		inUse[id] = true
+		if entry, _, ok := disk.get(id[:]); ok {
+			inUse[id] = entry
+		}
 	}
 	packed := map[[actionIDSize]byte]bool{}
 	for _, pack := range old {
@@ -170,16 +181,24 @@ func planPacks(opts Options, disk *diskStore, old [][sha256.Size]byte, used [][a
 		}
 		var total, live uint64
 		var ids [][actionIDSize]byte
-		for ; len(index) >= packRecordHeaderSize; index = index[packRecordHeaderSize:] {
+		old := false
+		for ; len(index) >= packIndexRecordSize; index = index[packIndexRecordSize:] {
 			id := [actionIDSize]byte(index)
 			size := packRecordHeaderSize + binary.BigEndian.Uint64(index[actionIDSize:])
 			total += size
-			if inUse[id] && !packed[id] {
+			entry, ok := inUse[id]
+			if !ok {
+				continue
+			}
+			if !bytes.Equal(entry.OutputID, index[packRecordHeaderSize:packIndexRecordSize]) {
+				old = true
+			} else if !packed[id] {
 				live += size
 				ids = append(ids, id)
 			}
 		}
-		if total < minPackSize || live < total/2 {
+		outdated = outdated || old
+		if old || total < minPackSize || live < total/2 {
 			continue
 		}
 		list.packs = append(list.packs, pack)
@@ -190,14 +209,14 @@ func planPacks(opts Options, disk *diskStore, old [][sha256.Size]byte, used [][a
 	for _, id := range used {
 		if packed[id] {
 			list.packed = append(list.packed, id)
-		} else if entry, _, ok := disk.get(id[:]); ok && entry.Size <= maxPackedOutput {
+		} else if entry, ok := inUse[id]; ok && entry.Size <= maxPackedOutput {
 			list.packed = append(list.packed, id)
 			add = append(add, id)
 		} else {
 			list.singles = append(list.singles, id)
 		}
 	}
-	return list, add
+	return list, add, outdated
 }
 
 // writePacks stores entries, read from local disk, in new packs.
@@ -239,8 +258,8 @@ func writePack(w io.Writer, disk *diskStore, entries [][actionIDSize]byte) (id [
 	for n < len(entries) && size < maxPackSize {
 		actionID := entries[n]
 		n++
-		entry, _, ok := disk.get(actionID[:])
-		if !ok {
+		entry, local, ok := disk.get(actionID[:])
+		if !ok || local {
 			continue
 		}
 		body, err := os.ReadFile(entry.DiskPath)

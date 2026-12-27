@@ -61,6 +61,21 @@ func (d *diskStore) get(actionID []byte) (entry Entry, local, ok bool) {
 	return Entry{OutputID: outputID, Size: size, Time: time.Unix(0, nanos), DiskPath: path}, len(fields) == 4, true
 }
 
+func (d *diskStore) isDirIndex(actionID []byte) bool {
+	entry, _, ok := d.get(actionID)
+	if !ok {
+		return false
+	}
+	f, err := os.Open(entry.DiskPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	head := make([]byte, indexCountOffset+4)
+	_, err = io.ReadFull(f, head)
+	return err == nil && isDirIndex(head)
+}
+
 func (d *diskStore) put(actionID, outputID, body []byte, now time.Time, local bool) (string, error) {
 	path := d.outputPath(outputID)
 	if info, err := os.Stat(path); err != nil || info.Size() != int64(len(body)) {

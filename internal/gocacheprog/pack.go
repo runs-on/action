@@ -19,6 +19,10 @@ import (
 // few packs, which its next run downloads whole. Entries keep their own key,
 // so other jobs still find each one.
 //
+// Test records are not packed: the go command rewrites them under the same
+// action ID, and expires results by the time they were stored, so a pack would
+// bring back old ones.
+//
 // A pack is a sequence of records: the 32-byte action ID, the size of what
 // follows (8 bytes), then the entry as stored under its own key. Packs are
 // named after their content and never change.
@@ -148,12 +152,11 @@ func (c *Cache) fetchPack(id [sha256.Size]byte) error {
 	return os.WriteFile(packIndexPath(c.opts, id), index, 0o644)
 }
 
-// storeRecord writes one packed entry to local disk, unless this job may not
-// use it.
+// storeRecord writes one packed entry to local disk.
 func (c *Cache) storeRecord(actionID, record []byte) error {
 	magic, rest := record[:magicSize], record[magicSize:]
-	if !bytes.Equal(magic, buildMagic) && !(c.opts.ShareTestResults && bytes.Equal(magic, testMagic)) {
-		return nil
+	if !bytes.Equal(magic, buildMagic) {
+		return errCorruptEntry
 	}
 	stored := time.Unix(0, int64(binary.BigEndian.Uint64(rest[:timeSize])))
 	rest = rest[timeSize:]
@@ -164,8 +167,7 @@ func (c *Cache) storeRecord(actionID, record []byte) error {
 // it downloaded that are worth keeping, and which of its packed entries need a
 // new pack. A pack stays when it is large enough and most of it is still used.
 // One that holds an earlier output of a used entry never stays, and outdated
-// tells that there was one: the go command rewrites some test records under the
-// same action ID, and the next run must get the last one.
+// tells that there was one: the next run must get the last output.
 func planPacks(opts Options, disk *diskStore, old [][sha256.Size]byte, used [][actionIDSize]byte) (list jobList, add [][actionIDSize]byte, outdated bool) {
 	inUse := make(map[[actionIDSize]byte]Entry, len(used))
 	for _, id := range used {
@@ -209,7 +211,7 @@ func planPacks(opts Options, disk *diskStore, old [][sha256.Size]byte, used [][a
 	for _, id := range used {
 		if packed[id] {
 			list.packed = append(list.packed, id)
-		} else if entry, ok := inUse[id]; ok && entry.Size <= maxPackedOutput {
+		} else if entry, ok := inUse[id]; ok && entry.Size <= maxPackedOutput && !disk.isTestRecord(entry) {
 			list.packed = append(list.packed, id)
 			add = append(add, id)
 		} else {
@@ -268,14 +270,10 @@ func writePack(w io.Writer, disk *diskStore, entries [][actionIDSize]byte) (id [
 		} else if err != nil {
 			return id, n, err
 		}
-		magic := buildMagic
-		if isTestRecord(body) {
-			magic = testMagic
-		}
 		record := make([]byte, 0, packRecordHeaderSize+headerSize+len(body))
 		record = append(record, actionID[:]...)
 		record = binary.BigEndian.AppendUint64(record, uint64(headerSize+len(body)))
-		record = append(record, magic...)
+		record = append(record, buildMagic...)
 		record = binary.BigEndian.AppendUint64(record, uint64(entry.Time.UnixNano()))
 		record = append(record, entry.OutputID...)
 		record = append(record, body...)

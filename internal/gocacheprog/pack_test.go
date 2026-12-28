@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // countingStore is a key/value cache that counts requests by kind of object.
@@ -227,10 +228,13 @@ func TestListWithoutPacksIsReplaced(t *testing.T) {
 	}
 }
 
-func TestPackedTestRecordsStayWithJobsThatShareThem(t *testing.T) {
-	_, endpoint := newCountingStore(t)
+func TestTestRecordsStayOutOfPacks(t *testing.T) {
+	store, endpoint := newCountingStore(t)
 	build := map[int][]byte{1: []byte("compiled package"), 2: []byte("# test log\ngetenv HOME\n")}
 	runJob(t, endpoint, true, build)
+	if store.contains("packs", testLogMagic) || !store.contains("packs", build[1]) {
+		t.Error("want a pack with the compiled package and without the test record")
+	}
 	if missed, _ := runJob(t, endpoint, true, build); missed != 0 {
 		t.Errorf("a job that shares test results missed %d entries, want 0", missed)
 	}
@@ -307,14 +311,12 @@ func TestLocalTestRecordsAreNotPacked(t *testing.T) {
 	}
 }
 
-// The go command rewrites the log of what a test read under the same action
-// ID, so the next run must get the last one.
-func TestNextRunGetsTheLastTestLog(t *testing.T) {
+// The go command rewrites some records under the same action ID: the log of
+// what a test read, and an empty record that a coverage profile replaces. The
+// next run must get the last one.
+func TestNextRunGetsTheLastOutput(t *testing.T) {
 	_, endpoint := newCountingStore(t)
-	build := map[int][]byte{1: []byte("# test log\ngetenv OLD\n")}
-	for i := range 60 {
-		build[100+i] = bytes.Repeat(action(i), maxPackedOutput/actionIDSize)
-	}
+	build := filler(map[int][]byte{1: []byte("# test log\ngetenv OLD\n"), 3: {}})
 	runJob(t, endpoint, true, build)
 
 	opts := Options{Dir: t.TempDir(), Endpoint: endpoint, Namespace: "test", ShareTestResults: true}
@@ -330,6 +332,7 @@ func TestNextRunGetsTheLastTestLog(t *testing.T) {
 	last := []byte("# test log\ngetenv NEW\n")
 	put(t, c, 1, last)
 	put(t, c, 2, []byte("ok  \texample.com/m\t0.01s\n"))
+	put(t, c, 3, []byte("mode: set\n"))
 	_ = c.Close()
 	if _, err := SaveList(opts, "job"); err != nil {
 		t.Fatal(err)
@@ -337,6 +340,7 @@ func TestNextRunGetsTheLastTestLog(t *testing.T) {
 
 	build[1] = last
 	build[2] = []byte("ok  \texample.com/m\t0.01s\n")
+	build[3] = []byte("mode: set\n")
 	if missed, saved := runJob(t, endpoint, true, build); missed != 0 || saved != 0 {
 		t.Errorf("the next run missed %d entries and saved %d, want 0 and 0", missed, saved)
 	}
@@ -352,4 +356,70 @@ func TestLargeIndexIsStoredOnItsOwn(t *testing.T) {
 	if missed, saved := runJob(t, endpoint, false, build); missed != 0 || saved != 0 || len(store.puts) != 0 {
 		t.Errorf("an unchanged run missed %d entries, saved %d and made PUTs %v, want 0, 0 and none", missed, saved, store.puts)
 	}
+}
+
+// filler makes a pack large enough to be kept.
+func filler(build map[int][]byte) map[int][]byte {
+	for i := range 60 {
+		build[100+i] = bytes.Repeat(action(i), maxPackedOutput/actionIDSize)
+	}
+	return build
+}
+
+// The go command does not wait for the prefetch: what it stores meanwhile is
+// newer than what a pack brings later.
+func TestPrefetchKeepsWhatTheJobStored(t *testing.T) {
+	for name, old := range map[string][]byte{"packed": {}, "test log": []byte("# test log\ngetenv OLD\n")} {
+		t.Run(name, func(t *testing.T) {
+			_, endpoint := newCountingStore(t)
+			runJob(t, endpoint, true, filler(map[int][]byte{1: old}))
+			opts := Options{Dir: t.TempDir(), Endpoint: endpoint, Namespace: "test", ShareTestResults: true}
+			c := openCache(t, opts)
+			last := []byte("# test log\ngetenv NEW\n")
+			put(t, c, 1, last)
+			if err := Prefetch(opts, "job"); err != nil {
+				t.Fatal(err)
+			}
+			entry, ok, _ := c.Get(action(1))
+			if want := sha256.Sum256(last); !ok || !bytes.Equal(entry.OutputID, want[:]) {
+				t.Errorf("the prefetch replaced what the job stored: found %v, output %x", ok, entry.OutputID)
+			}
+			_ = c.Close()
+		})
+	}
+}
+
+// A test that runs again after go clean -testcache can print the same. The go
+// command expires results by their time, so the next run needs the new one.
+func TestNextRunGetsTheTimeOfARepeatedTestResult(t *testing.T) {
+	_, endpoint := newCountingStore(t)
+	result := []byte("ok  \texample.com/m\t0.01s\n")
+	build := filler(map[int][]byte{1: result})
+	runJob(t, endpoint, true, build)
+
+	open := func() (Options, *Cache) {
+		opts := Options{Dir: t.TempDir(), Endpoint: endpoint, Namespace: "test", ShareTestResults: true}
+		if err := Prefetch(opts, "job"); err != nil {
+			t.Fatal(err)
+		}
+		c := openCache(t, opts)
+		for n := range build {
+			if _, ok, _ := c.Get(action(n)); !ok {
+				t.Fatalf("entry %d missed", n)
+			}
+		}
+		return opts, c
+	}
+	opts, c := open()
+	expired := time.Now()
+	put(t, c, 1, result)
+	_ = c.Close()
+	if _, err := SaveList(opts, "job"); err != nil {
+		t.Fatal(err)
+	}
+	_, c = open()
+	if entry, _, _ := c.Get(action(1)); entry.Time.Before(expired) {
+		t.Errorf("the next run got the result stored at %v, before the results expired at %v", entry.Time, expired)
+	}
+	_ = c.Close()
 }

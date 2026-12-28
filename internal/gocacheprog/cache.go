@@ -68,6 +68,20 @@ func isTestRecord(body []byte) bool {
 	return bytes.HasPrefix(lastLine, testResultPrefix)
 }
 
+// The go command keys the package index of a directory outside the module
+// cache by its files' times (cmd/go/internal/modindex), which are new in
+// every checkout: no other job can use one from a checkout. Such an index
+// holds a single package, unlike most module indexes, and is cheap to make
+// again, so it is only shared through the job's packs.
+var indexMagic = []byte("go index v")
+
+const indexCountOffset = 16
+
+func isDirIndex(body []byte) bool {
+	return bytes.HasPrefix(body, indexMagic) && len(body) >= indexCountOffset+4 &&
+		binary.LittleEndian.Uint32(body[indexCountOffset:]) == 1
+}
+
 var errCorruptEntry = errors.New("remote entry does not match its output ID")
 
 // Options configures a Cache.
@@ -251,7 +265,8 @@ func (c *Cache) Put(actionID, outputID, body []byte) (string, error) {
 		return path, err
 	}
 	c.markUsed(actionID)
-	if c.remoteUp() && len(actionID) == actionIDSize {
+	packedOnly := isDirIndex(body) && len(body) <= maxPackedOutput
+	if c.remoteUp() && len(actionID) == actionIDSize && !packedOnly {
 		c.uploadWG.Add(1)
 		select {
 		case c.uploads <- upload{actionID: actionID, outputID: outputID, stored: stored, test: test}:

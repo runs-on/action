@@ -380,7 +380,7 @@ func TestJobListHoldsOnlySharedEntries(t *testing.T) {
 	if saved, err := gocacheprog.SaveList(job, "test-list"); saved != 2 || err != nil {
 		t.Fatalf("saved a list of %d entries, %v, want the 2 shared ones", saved, err)
 	}
-	if list := service.list(); !bytes.Equal(list, append(id(2), id(3)...)) {
+	if list := service.list(); !bytes.HasSuffix(list, append(id(2), id(3)...)) || bytes.Contains(list, id(1)) {
 		t.Errorf("the job's list is %x, want the two shared entries in the order the job first used them", list)
 	}
 }

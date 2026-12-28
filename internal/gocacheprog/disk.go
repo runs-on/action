@@ -61,6 +61,26 @@ func (d *diskStore) get(actionID []byte) (entry Entry, local, ok bool) {
 	return Entry{OutputID: outputID, Size: size, Time: time.Unix(0, nanos), DiskPath: path}, len(fields) == 4, true
 }
 
+func (d *diskStore) isTestRecord(entry Entry) bool {
+	body, err := os.ReadFile(entry.DiskPath)
+	return err == nil && isTestRecord(body)
+}
+
+func (d *diskStore) isDirIndex(actionID []byte) bool {
+	entry, _, ok := d.get(actionID)
+	if !ok {
+		return false
+	}
+	f, err := os.Open(entry.DiskPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	head := make([]byte, indexCountOffset+4)
+	_, err = io.ReadFull(f, head)
+	return err == nil && isDirIndex(head)
+}
+
 func (d *diskStore) put(actionID, outputID, body []byte, now time.Time, local bool) (string, error) {
 	path := d.outputPath(outputID)
 	if info, err := os.Stat(path); err != nil || info.Size() != int64(len(body)) {
@@ -73,11 +93,15 @@ func (d *diskStore) put(actionID, outputID, body []byte, now time.Time, local bo
 
 // putStream stores an output read from body without holding it in memory. The
 // go command's output ID is the SHA-256 of the output: one that does not
-// match is not stored.
+// match is not stored. An entry the job stored while the download ran is newer
+// and stays.
 func (d *diskStore) putStream(actionID, outputID []byte, body io.Reader, now time.Time) error {
 	size, err := d.writeAtomically(d.outputPath(outputID), body, outputID)
 	if err != nil {
 		return err
+	}
+	if _, _, ok := d.get(actionID); ok {
+		return nil
 	}
 	return d.putAction(actionID, outputID, size, now, false)
 }
